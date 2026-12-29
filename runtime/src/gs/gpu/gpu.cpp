@@ -1,3 +1,4 @@
+#include "ps2/largo.hpp"
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
@@ -70,6 +71,7 @@ constexpr std::uint32_t kSetupWords = 40;  // 25 fields, then the texture, frame
 constexpr std::uint32_t kMipWords = 8;     // the mipmap words of a setup, in a table beside the setups (Batch::mips, make_mip)
 constexpr std::uint32_t kDecodedWords = 4u << 20;
 constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // allocated in g_decoded only when PS2_TEX_OVERRIDES is enabled
+std::uint32_t g_sky_offset = 0;
 constexpr std::uint32_t kDecodePrims = 64;
 
 
@@ -94,6 +96,16 @@ WGPUBindGroupLayout g_blit_layout = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
 WGPUBuffer g_blit_params = nullptr;
 DisplaySource g_last_src = {};
+
+static DisplaySource sims_vista_diretta(const DisplaySource &pal) {
+    static const bool diretta = os::env("SIMS_VISTA_DIRETTA") != "0";
+    if (diretta && (pal.fbp == 0 || pal.fbp == 2560) && pal.fbw == 10 && pal.psm == 10 &&
+        pal.width == 640 && pal.height == 511 && !pal.overlay.active &&
+        ps2::g_schermata.load(std::memory_order_relaxed) == 1 && ps2::cielo_vista().visibile) {
+        return DisplaySource{5120, 10, 0, 0, 0, 640, 448, false, {}};
+    }
+    return pal;
+}
 // The overlay (overlay.hpp): the quick menu's panel, drawn over the game's picture in the present pass with alpha blending. Its pixels
 // sit in a storage buffer like everything else here (no texture: the same code on every backend and in the browser build).
 struct Overlay {
@@ -109,6 +121,13 @@ std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without the game drawing: the quick menu's panel, a loaded state, a new swap chain
 bool g_have_previous = false;
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
+
+// Solo per i passaggi tra i buffer del lotto di Fuori Tutti, mai per un altro gioco.
+// A 2x i campioni più fitti usano direttamente la texture principale.
+static unsigned sims_livelli() {
+    static const bool riduci = os::env("SIMS_MIP_LOTTO") == "1";
+    return riduci ? (g_scale == 2 ? 0u : 1u) : 6u;
+}
 std::uint32_t g_sharp_2d = 1;
 bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
 
@@ -3213,6 +3232,15 @@ void flush_batch() {
     }
     const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset,
                                              alias_list, alias_serial, alias_x, alias_y, alias_w, alias_h});
+    if (g_sky_offset && b.fbp == 5120 && b.fpsm == 0 && b.zbp == 9600) {
+        const auto cielo = ps2::cielo_vista();
+        if (cielo.visibile) {
+            auto &p = g_param_records[param];
+            p[19] = g_sky_offset;
+            for (unsigned i = 0; i < 9; ++i) p[20 + i] = f2u(cielo.raggi[i]);
+            p[29] = f2u(cielo.ora);
+        }
+    }
     note_raster(prims, lists.tiles, lists.total, snapshot);
     if (stat::g_on) {
         stat::batch(prims, kWhyName[g_why]);
@@ -3712,7 +3740,7 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     rd.timestampWrites = timestamps;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : ps2::display_aspect();
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
     wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
@@ -5049,6 +5077,12 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     WGPULimits supported = WGPU_LIMITS_INIT;
     wgpuAdapterGetLimits(adapter, &supported);
     WGPULimits limits = WGPU_LIMITS_INIT;
+#ifdef __APPLE__
+    // Su iOS wgpu-native parte dai limiti minimi (4 buffer per shader, gs.wgsl ne usa 7): si chiede tutto quello che la GPU offre.
+    limits = supported;
+    limits.nextInChain = nullptr;
+    std::fprintf(stderr, "[gpu] limiti: %u buffer per shader, buffer fino a %llu MB\n", supported.maxStorageBuffersPerShaderStage, static_cast<unsigned long long>(supported.maxBufferSize >> 20));
+#endif
     limits.maxStorageBufferBindingSize = supported.maxStorageBufferBindingSize;
     limits.maxBufferSize = supported.maxBufferSize;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
@@ -5206,9 +5240,17 @@ bool init(Mode m) {
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
-    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
-    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);
-    g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    const std::uint32_t decoded_words = kCachedWords + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
+    std::vector<std::uint32_t> sky;
+    std::uint32_t sky_width = 0, sky_height = 0;
+    if (const auto path = os::env("SIMS_CIELO"); !path.empty()
+        && (!decode_png_rgba_ps2(path, sky_width, sky_height, sky) || sky_width != 1024 || sky_height != 512)) sky.clear();
+    g_sky_offset = sky.empty() ? 0u : decoded_words;
+    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage
+        | (g_tex_overrides_enabled || g_sky_offset ? WGPUBufferUsage_CopyDst : 0);
+    g_decoded = make_buffer((decoded_words + static_cast<std::uint64_t>(sky.size())) * 4, decoded_usage);
+    if (g_sky_offset)
+        wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(g_sky_offset) * 4, sky.data(), sky.size() * 4);
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
     g_dec_stat = !os::env("PS2_DECODE_CACHE_STAT").empty();
@@ -5428,6 +5470,13 @@ void draw(const State &st, const Vertex *v, int count) {
         cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
                     (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
         cache.mip_top = make_mip(st, attr, cache.mip);
+        if (cache.setup[12] == 11840 && cache.setup[14] == 0 && cache.mip_top) {
+            const auto livelli = sims_livelli();
+            if (cache.mip_top > livelli) {
+                cache.mip[0] = livelli ? (cache.mip[0] & ~14u) | (livelli << 1) : 0u;
+                cache.mip_top = livelli;
+            }
+        }
         if (cache.flags & 2u) {
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
@@ -5441,6 +5490,13 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
+    if (prim == 6 && (flags & 2u) && (flags & 32u) && setup[5] == 0 && setup[3] == 0 && setup[14] == 0) {
+        const auto livelli = sims_livelli();
+        if ((livelli < 1 && setup[12] == 11840 && setup[1] == 12864) ||
+            (livelli < 2 && setup[12] == 12864 && setup[1] == 13120) ||
+            (livelli < 3 && setup[12] == 13120 && setup[1] == 13184) ||
+            (livelli < 4 && setup[12] == 13184 && setup[1] == 13216)) return;
+    }
     const bool fst = flags & 16u, iip = flags & 1u;
     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
     const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
@@ -6157,7 +6213,163 @@ void stats() {
                  static_cast<unsigned long long>(g_filter_shapes));
 }
 
+// SIMS60 stima inizio
+struct SimsRitmo {
+    WGPUComputePipeline pipeline = nullptr;
+    WGPUBindGroup gruppo = nullptr;
+    bool attivo = false, valido = false, stima = false;
+    double origine = 0, ultimo = 0;
+    std::uint32_t dati[8]{};
+} g_ritmo;
+static bool sims_fluido() {
+    static const bool on = os::env("SIMS_FLUIDO") == "1";
+    return on;
+}
+static void sims_riparti() {
+    auto &r = g_ritmo;
+    r.attivo = r.valido = r.stima = false;
+    r.ultimo = r.origine = 0;
+    if (r.gruppo) wgpuBindGroupRelease(r.gruppo);
+    r.gruppo = nullptr;
+}
+static bool sims_moto() {
+    auto &r = g_ritmo;
+    if (r.gruppo) return true;
+    if (!r.pipeline) {
+        static constexpr char testo[] = R"WGSL(
+struct Param { w:u32, h:u32, ora:u32, prima:u32, fase:u32, sw:u32, sh:u32, op:u32 }
+@group(0) @binding(0) var<storage, read_write> img: array<u32>;
+@group(0) @binding(1) var<uniform> par: Param;
+fn luce(base:u32, p:vec2<i32>) -> f32 {
+    let xy = vec2<u32>(clamp(p,vec2<i32>(0),vec2<i32>(639,447))) * (par.w / 640u);
+    let c = unpack4x8unorm(img[base + xy.y * par.w + xy.x]);
+    return dot(c.rgb,vec3<f32>(0.25,0.625,0.125));
+}
+fn costo(c:vec2<i32>, d:vec2<i32>) -> f32 {
+    let a = c - d / 2;
+    let b = a + d;
+    var e = 0.0;
+    for (var y = -3; y <= 3; y += 3) {
+        for (var x = -3; x <= 3; x += 3) {
+            let k = vec2<i32>(x,y);
+            e += abs(luce(par.prima,a+k) - luce(par.ora,b+k));
+        }
+    }
+    return e + 0.006 * f32(abs(d.x)+abs(d.y));
+}
+@compute @workgroup_size(8,8)
+fn moto(@builtin(global_invocation_id) id:vec3<u32>) {
+    if (id.x >= 80u || id.y >= 56u) { return; }
+    let c = vec2<i32>(id.xy) * 8 + 4;
+    var d = vec2<i32>(0);
+    var minimo = costo(c,d);
+    let iniziale = minimo;
+    if (iniziale > 0.055) {
+        for (var passo = 4; passo > 0; passo /= 2) {
+            let centro = d;
+            for (var i = 0; i < 9; i++) {
+                if (i == 4) { continue; }
+                let v = centro + vec2<i32>(i % 3 - 1,i / 3 - 1) * passo;
+                let e = costo(c,v);
+                if (e < minimo) { minimo = e; d = v; }
+            }
+        }
+    }
+    let fiducia = smoothstep(0.12,0.55,(iniziale - minimo) / max(iniziale, 0.01));
+    img[arrayLength(&img) - 8192u + id.y*80u + id.x] = pack2x16float(vec2<f32>(d) * fiducia);
+}
+)WGSL";
+        WGPUShaderSourceWGSL wg = WGPU_SHADER_SOURCE_WGSL_INIT;
+        wg.code = view(testo);
+        WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        md.nextInChain = &wg.chain;
+        auto modulo = wgpuDeviceCreateShaderModule(g_device, &md);
+        WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        cd.compute.module = modulo;
+        cd.compute.entryPoint = view("moto");
+        r.pipeline = wgpuDeviceCreateComputePipeline(g_device, &cd);
+        wgpuShaderModuleRelease(modulo);
+        if (!r.pipeline) return false;
+    }
+    auto layout = wgpuComputePipelineGetBindGroupLayout(r.pipeline, 0);
+    WGPUBindGroupEntry v[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    v[0].binding = 0; v[0].buffer = g_scratch; v[0].size = WGPU_WHOLE_SIZE;
+    v[1].binding = 1; v[1].buffer = g_blit_params; v[1].size = 32;
+    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    gd.layout = layout; gd.entryCount = 2; gd.entries = v;
+    r.gruppo = wgpuDeviceCreateBindGroup(g_device, &gd);
+    wgpuBindGroupLayoutRelease(layout);
+    return r.gruppo != nullptr;
+}
+static double sims_ora() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// SIMS60 stima fine
+// SIMS60 uscita inizio
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+extern "C" int sims_prenota();
+extern "C" void sims_ferma();
+extern "C" void sims_consegna(int, void *, void *, unsigned, unsigned, unsigned);
+extern "C" void sims_completa(int, bool);
+static void sims_copia(int n, const std::uint32_t *blit) {
+    auto &r = g_ritmo;
+    struct Slot { WGPUTexture scena = nullptr, vettori = nullptr; unsigned w = 0; };
+    static Slot slot[6];
+    auto &s = slot[n];
+    auto crea = [](unsigned w, unsigned h, WGPUTextureFormat fmt) {
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.dimension = WGPUTextureDimension_2D;
+        td.size = {w,h,1};
+        td.format = fmt;
+        td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+        return wgpuDeviceCreateTexture(g_device, &td);
+    };
+    if (s.w != blit[0]) {
+        if (s.scena) wgpuTextureRelease(s.scena);
+        s.scena = crea(blit[0],blit[1],WGPUTextureFormat_RGBA8Unorm);
+        s.w = blit[0];
+    }
+    if (!s.vettori) s.vettori = crea(128,35,WGPUTextureFormat_RG16Float);
+    auto enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    auto pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+    wgpuComputePassEncoderSetPipeline(pass, r.pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, r.gruppo, 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, 10, 7, 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    auto copia = [&](WGPUTexture texture, unsigned w, unsigned h, unsigned offset) {
+        WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        src.buffer = g_scratch;
+        src.layout.offset = 4ull * offset;
+        src.layout.bytesPerRow = w * 4;
+        src.layout.rowsPerImage = h;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = texture;
+        WGPUExtent3D size = {w,h,1};
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &size);
+    };
+    copia(s.scena, blit[0], blit[1], blit[2]);
+    copia(s.vettori, 128,35, g_copy_words + 2*g_field_words - 8192);
+    auto cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+    r.attivo = true;
+    sims_consegna(n,wgpuTextureGetNativeMetalTexture(s.scena),wgpuTextureGetNativeMetalTexture(s.vettori),
+                  blit[5],blit[6],ps2::picture_frame());
+    WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowProcessEvents;
+    cb.userdata1 = reinterpret_cast<void *>(uintptr_t(n+1));
+    cb.callback = [](WGPUQueueWorkDoneStatus stato, WGPUStringView, void *p, void *) {
+        sims_completa(int(reinterpret_cast<uintptr_t>(p))-1, stato == WGPUQueueWorkDoneStatus_Success);
+    };
+    wgpuQueueOnSubmittedWorkDone(g_queue, cb);
+}
+#endif
+// SIMS60 uscita fine
 void configure_surface() {
+    sims_riparti();
     post::drain();  // no present of the old swap chain may be in flight
     ++g_picture_epoch;
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
@@ -6469,7 +6681,7 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
         const std::uint32_t words[19] = {src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
                                          o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height};
         const hw::LiveDisplay d{src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, scratch_at, src.halved, o.active};
-        if (hw::live_display(d, words, 19)) return;
+        if (!g_param_records[param][19] && hw::live_display(d, words, 19)) return;
         const int rows = src.halved ? static_cast<int>((src.height + 1) / 2) : static_cast<int>(src.height);
         const Range r = pages(src.fbp, src.fbw, src.psm, static_cast<int>(src.dbx), static_cast<int>(src.dby), static_cast<int>(src.dbx + src.width) - 1, static_cast<int>(src.dby) + rows - 1);
         hw::live_reader(r.lo, r.hi);
@@ -6483,8 +6695,13 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
 
 std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
     const DisplayOverlay &o = src.overlay;
+    const ps2::CieloVista cielo = g_sky_offset ? ps2::cielo_vista() : ps2::CieloVista{};
+    const float *r = cielo.raggi;
     return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
-                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
+                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height,
+                        cielo.visibile ? g_sky_offset : 0,
+                        f2u(r[0]), f2u(r[1]), f2u(r[2]), f2u(r[3]), f2u(r[4]), f2u(r[5]), f2u(r[6]), f2u(r[7]), f2u(r[8]),
+                        f2u(cielo.ora), f2u(cielo.astro[0]), f2u(cielo.astro[1]), f2u(cielo.astro[2])});
 }
 
 std::uint32_t scale() { return g_scale; }
@@ -6511,6 +6728,7 @@ void set_scale(std::uint32_t new_scale) {
     // the depth round trip's copies stay: each knows its scale, so a read still gives the game its bytes and a put-back at the new scale is refused
 
     g_scale = new_scale;
+    g_setup_cache.generation = ~g_setup_generation;  // MXL dipende anche dalla scala
     ps2::set_video_scale(g_scale);
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_field_words = (1u << 19) * g_scale * g_scale;
@@ -6550,7 +6768,7 @@ void set_scale(std::uint32_t new_scale) {
         const std::uint32_t param = display_params(g_last_src, current);
         push_display(g_last_src, current, param);
         const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-        const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const float aspect = g_options.widescreen ? 16.0f / 9.0f : ps2::display_aspect();
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
         const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
@@ -6599,7 +6817,8 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
     std::memcpy(key, words, sizeof words);
 }
 
-bool present(const DisplaySource &src) {
+bool present(const DisplaySource &pal) {
+    const DisplaySource src = sims_vista_diretta(pal);
     if (!g_surface) return false;
     g_last_src = src;
     apply_pending_scale();
@@ -6650,7 +6869,7 @@ bool present(const DisplaySource &src) {
     const std::uint32_t param = display_params(src, current);
     push_display(src, current, param);
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : ps2::display_aspect();
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
     post::drain();  // the last picture is presented before this one's acquire
@@ -6661,6 +6880,23 @@ bool present(const DisplaySource &src) {
     g_last_width = src.width;
     g_last_height = src.height;
     if (log.on) log.lap(log.flush);
+// SIMS60 sorgente inizio
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    if (sims_fluido() && src.fbp == 5120 && src.width == 640 && src.height == 448 &&
+        src.psm == 0 && !src.halved && !src.overlay.active && !g_live && sims_moto()) {
+        wgpuDevicePoll(g_device, false, nullptr);
+        const int n = sims_prenota();
+        if (n >= 0) {
+            submit();
+            post::drain();
+            if (n < 6) sims_copia(n, blit);
+            return true;
+        }
+    }
+    if (g_ritmo.attivo) sims_ferma();
+    g_ritmo.attivo = false;
+#endif
+// SIMS60 sorgente fine
     static FakeStatus fake;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     const auto acquire_from = PresentLog::Clock::now();
@@ -6842,6 +7078,13 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
     g_overlay.on = g_overlay.group != nullptr;
 }
 
+// SIMS60 schermo inizio
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+void sims_poll() {
+    if (g_ritmo.attivo && g_device) wgpuDevicePoll(g_device, false, nullptr);
+}
+#endif
+// SIMS60 schermo fine
 bool present_again() {
     if (!g_surface) return false;
     post::drain();
@@ -6850,7 +7093,7 @@ bool present_again() {
     // the same picture as the last present (its fields are still in the scratch buffer: the game draws nothing while it waits), with the
     // window's size and the picture look of now
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : ps2::display_aspect();
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
@@ -6950,7 +7193,8 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
     return newest != nullptr;
 }
 
-bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+bool display(const DisplaySource &pal, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    const DisplaySource src = sims_vista_diretta(pal);
     g_last_src = src;
     apply_pending_scale();
     flush_all();

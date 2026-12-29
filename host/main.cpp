@@ -73,16 +73,29 @@ void register_generated_vu();
 
 namespace {
 
+std::filesystem::path absolute_host_path(const std::string &text, std::error_code &error) {
+    auto path = ps2::os::path(text);
+#ifdef __SWITCH__
+    // newlib's sdmc:/ and romfs:/ device paths are absolute in libnx.
+    const std::size_t colon = text.find(':');
+    if (colon != std::string::npos && colon == text.find_first_of(":/") && text.compare(colon, 2, ":/") == 0) {
+        error.clear();
+        return path;
+    }
+#endif
+    return std::filesystem::absolute(path, error);
+}
+
 // The game folder port.sh made (games/<name>): --game-dir when given, else the first of the program's folder, its parent and the
 // disc image's folder that holds vu1/ or entries.txt. Empty when none does. The log starts before the arguments are read in full
 // and needs the answer too, so this is one function used in both places.
 std::filesystem::path find_game_dir(const std::string &program_location, const std::string &disc_path, const std::string &explicit_dir) {
     std::error_code error;
-    if (!explicit_dir.empty()) return std::filesystem::absolute(ps2::os::path(explicit_dir), error);
-    const std::filesystem::path program_file = std::filesystem::absolute(ps2::os::path(program_location), error);
+    if (!explicit_dir.empty()) return absolute_host_path(explicit_dir, error);
+    const std::filesystem::path program_file = absolute_host_path(program_location, error);
     std::vector<std::filesystem::path> places{program_file.parent_path(), program_file.parent_path().parent_path()};
     if (!disc_path.empty()) {
-        const std::filesystem::path disc = std::filesystem::absolute(ps2::os::path(disc_path), error);
+        const std::filesystem::path disc = absolute_host_path(disc_path, error);
         if (!error) places.push_back(disc.parent_path());
     }
     for (const auto &place : places)
@@ -159,7 +172,7 @@ void connect_output() {
 }
 #endif
 
-#ifdef PS2_WINDOW
+#if defined(PS2_WINDOW) && !defined(__SWITCH__)
 // While a window is open the runner's log (stderr) is kept in two more places: in memory (the last lines go into an F9 report) and
 // in a file, logs\ps2run_<date>_<time>.log next to the memory card (the newest 10 are kept). A program started by a double-click or a
 // shortcut has no console, so without the file nobody could read what it said before it crashed. The log still reaches the
@@ -416,6 +429,7 @@ private:
 LogTee g_log;
 #endif
 
+#ifndef __SWITCH__
 // After a crash the card is never written over the card file (the card in memory may be half of a save, or damaged): the newest
 // card, if it changed since the file was last written, goes to "<card>.crash.ps2" beside it. This saves it and puts the line about
 // it into `line` (snprintf only: no allocation, no stream lock), returning the line's length, 0 for none.
@@ -517,6 +531,7 @@ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *rep
     (void)all, (void)length, (void)card;
 #endif
 }
+#endif  // !__SWITCH__
 
 }
 
@@ -739,8 +754,10 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     ps2::host::reserve_crash_stack();
 #endif
+#ifndef __SWITCH__
     crash::install(after_crash);
-#ifndef _WIN32
+#endif
+#if !defined(_WIN32) && !defined(__SWITCH__)
     start_card_helper();
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
@@ -819,6 +836,7 @@ int main(int argc, char **argv) {
         // PS2_CRASH_TEST=<thread>:<kind>[:<frame>]: a failure on purpose to look at the crash lines, off unless set (ps2/crash.hpp). Read
         // after the switch file, so the file can hold it too, and before the log copy starts: its thread ("tee") checks the plan at once.
         ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());
+#ifndef __SWITCH__  // libnx has no pipe-backed desktop console
         // PS2_LOG_COPY=1 (a test aid): a headless run keeps the log copy too, so the log file can be tested without a window
         if (ps2::os::env("PS2_LOG_COPY") == "1") window_run = true;
         // PS2_NO_LOG_COPY=1 leaves the log alone (no memory copy, no file): the way back if the pipe is ever in the way
@@ -828,6 +846,7 @@ int main(int argc, char **argv) {
             ps2::g_options.on_exit = [] { g_log.stop(); };
             std::atexit([] { g_log.stop(); });  // the window run that returns from main
         }
+#endif
     }
 #else
     ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
@@ -948,10 +967,10 @@ int main(int argc, char **argv) {
     // The image can be on another drive, and a portable runner need not be in the build tree. --game-dir names the folder
     // port.sh made independently of both paths. Otherwise keep looking around the ELF, then beside the image, as before.
     std::error_code error;
-    const std::filesystem::path program_file = std::filesystem::absolute(ps2::os::path(program_location), error);
+    const std::filesystem::path program_file = absolute_host_path(program_location, error);
     std::filesystem::path game_dir;
     if (!given_game_dir.empty()) {
-        game_dir = std::filesystem::absolute(ps2::os::path(given_game_dir), error);
+        game_dir = absolute_host_path(given_game_dir, error);
         if (error || !std::filesystem::is_directory(game_dir, error)) {
             std::fprintf(stderr, "[game] not a directory: %s\n", given_game_dir.c_str());
             return 1;

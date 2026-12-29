@@ -311,8 +311,35 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
     return sum / f32(n.x * n.y);
 }
 
+// SIMS60 campiona inizio
+fn flusso(p: vec2<i32>) -> vec2<f32> {
+    let c = clamp(p, vec2<i32>(0), vec2<i32>(79,55));
+    let idx = arrayLength(&pixels) - 8192u + u32(c.y * 80 + c.x);
+    return unpack2x16float(pixels[idx]);
+}
+
+fn intermedia(uv: vec2<f32>) -> vec3<f32> {
+    let t = f32(blit.blend & 65535u) / 65535.0;
+    let q = uv * vec2<f32>(80.0,56.0) - 0.5;
+    let p = vec2<i32>(floor(q));
+    let f = fract(q);
+    let a = mix(flusso(p), flusso(p + vec2<i32>(1,0)), f.x);
+    let b = mix(flusso(p + vec2<i32>(0,1)), flusso(p + vec2<i32>(1,1)), f.x);
+    let moto = mix(a,b,f.y) / vec2<f32>(640.0,448.0);
+    // Proteggi testi e zone immobili. Se i due campioni non corrispondono,
+    // usa il fotogramma temporalmente più vicino invece di sdoppiare i contorni.
+    let old = sample(blit.previous, uv - t * moto).rgb;
+    let newcol = sample(blit.current, uv + (1.0 - t) * moto).rgb;
+    let err = abs(old - newcol);
+    let stop = smoothstep(0.13,0.32,max(max(err.r,err.g),err.b));
+    return mix(old, newcol, mix(t, smoothstep(0.43,0.57,t), stop));
+}
+// SIMS60 campiona fine
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+    if ((blit.blend & 0x80000000u) != 0u) {
+        return vec4<f32>(intermedia(in.uv), 1.0);
+    }
     // Optional overscan crop (bits 8..10 of blit.options: 0=off, 1=3%, 2=5%, 3=7%, 4=10%)
     // trims CRT overscan margins so the active picture fills the viewport edge-to-edge.
     let crop_idx = (blit.options >> 8u) & 7u;

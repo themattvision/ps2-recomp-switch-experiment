@@ -1,4 +1,5 @@
 #include "gif.hpp"
+#include "../switch_timing.inc"
 
 #include "gs.hpp"
 #include "queue.hpp"
@@ -365,6 +366,7 @@ std::uint32_t packet_length(const std::uint8_t *data, std::uint32_t qwc) {
 // Lets held data out while PATH3 may run; with only_one, just the next packet.
 void release(bool only_one) {
     Held &h = g_held;
+    NX_TIME_SCOPE(nx_timing::packet);
     std::size_t done = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(h.data.size() / 16);
     while (done < total && (!h.masked || h.mid_packet)) {
@@ -451,6 +453,7 @@ void end_runaway_kick(std::uint32_t address) {
 }
 
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    NX_TIME_SCOPE(nx_timing::packet);
     if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
         end_runaway_kick(qwc);
         return;

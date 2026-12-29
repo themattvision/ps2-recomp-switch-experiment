@@ -526,6 +526,52 @@ fn load_clut(@builtin(local_invocation_index) k: u32, @builtin(workgroup_id) wid
     }
 }
 
+// Proietta la sfera del cielo lungo lo stesso raggio della camera.
+fn sims_sky(gid: vec2<u32>, w: u32, h: u32) -> u32 {
+    let mid = vec2<f32>((f32(gid.x) + 0.5) * 2.0 / f32(w) - 1.0, 1.0 - (f32(gid.y) + 0.5) * 2.0 / f32(h));
+    let front = vec3<f32>(bitcast<f32>(prm(20u)), bitcast<f32>(prm(21u)), bitcast<f32>(prm(22u)));
+    let right = vec3<f32>(bitcast<f32>(prm(23u)), bitcast<f32>(prm(24u)), bitcast<f32>(prm(25u)));
+    let up = vec3<f32>(bitcast<f32>(prm(26u)), bitcast<f32>(prm(27u)), bitcast<f32>(prm(28u)));
+    let ray = normalize(front + mid.x * right + mid.y * up);
+    let hour = bitcast<f32>(prm(29u));
+    let phase = (hour - 6.0) * 0.261799388;
+    let arc = sin(phase);
+    let sun = vec3<f32>(cos(phase), -0.6 * arc, 0.8 * arc);
+    let p = vec2<f32>(fract(atan2(ray.y, ray.x) * 0.159154943 + 0.5 + hour / 24.0) * 1024.0,
+                     clamp(0.5 - asin(clamp(ray.z, -1.0, 1.0)) * 0.318309886, 0.0, 1.0) * 511.0);
+    let a = vec2<u32>(floor(p));
+    let b = vec2<u32>((a.x + 1u) & 1023u, min(a.y + 1u, 511u));
+    let f = fract(p);
+    let off = prm(19u);
+    let g0 = mix(unpack4x8unorm(decoded[off + a.y * 1024u + a.x]), unpack4x8unorm(decoded[off + a.y * 1024u + b.x]), f.x);
+    let g1 = mix(unpack4x8unorm(decoded[off + b.y * 1024u + a.x]), unpack4x8unorm(decoded[off + b.y * 1024u + b.x]), f.x);
+    let cloud = mix(g0, g1, f.y).rgb;
+    let daylight = smoothstep(-0.18, 0.22, sun.z);
+    let dusk = 1.0 - smoothstep(0.01, 0.32, abs(sun.z));
+    let haze = 1.0 - smoothstep(0.0, 0.88, max(ray.z, 0.0));
+    let night = vec3<f32>(0.012, 0.027, 0.083) + cloud * vec3<f32>(0.055, 0.078, 0.145) * (0.32 + haze);
+    var rgb = mix(night, cloud, daylight);
+    let warm = mix(vec3<f32>(0.39, 0.22, 0.48), vec3<f32>(1.0, 0.47, 0.19), haze);
+    rgb = mix(rgb, warm * (0.53 + 0.64 * cloud.r), dusk * (0.44 + 0.47 * haze));
+    // Stelle fisse sulla volta celeste, indipendenti dalla deriva delle nuvole.
+    if ((hour < 7.5 || hour > 16.5) && daylight < 1.0 && ray.z > 0.0) {
+        let st = ray * 92.0;
+        let cell = vec3<u32>(floor(st + vec3<f32>(100.0)));
+        var seed = cell.x * 1597334677u ^ cell.y * 3812015801u ^ cell.z * 2798796415u;
+        seed = (seed ^ (seed >> 16u)) * 2246822519u;
+        let star = f32((seed ^ (seed >> 13u)) & 65535u) / 65535.0;
+        let dist = length(fract(st) - vec3<f32>(0.5));
+        rgb += vec3<f32>(0.86, 0.91, 1.0) * smoothstep(0.81, 1.0, star) * (1.0 - smoothstep(0.07, 0.28, dist)) * (1.0 - daylight) * smoothstep(0.0, 0.14, ray.z);
+    }
+    let dir = select(-sun, sun, sun.z >= 0.0);
+    let d = length(ray - dir);
+    let shine = select(vec3<f32>(0.82, 0.89, 1.0), vec3<f32>(1.0, 0.95, 0.69), sun.z >= 0.0);
+    let visible = smoothstep(0.0, 0.055, abs(sun.z)) * smoothstep(-0.035, 0.0, ray.z);
+    rgb += shine * visible * (0.025 / (d + 0.055)) * (1.0 - smoothstep(0.1, 0.6, d));
+    rgb = mix(rgb, shine, visible * (1.0 - smoothstep(0.034, 0.039, d)));
+    return pack4x8unorm(vec4<f32>(rgb, 1.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = prm(5u) * SCALE;
@@ -543,6 +589,8 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
         c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
     }
     c = c | 0xFF000000u;
+    // Il colore uniforme di fondo del lotto. Il secondo circuito conserva il suo disegno originale.
+    if (prm(19u) != 0u && (c == 0xFFE09088u || (prm(0u) == 5120u && c == 0xFFE1918Eu))) { c = sims_sky(gid.xy, w, h); }
     // The second read circuit (prm 9..18): its rectangle goes over the picture of the main one (PMODE ALP is 0xFF, all of it shows).
     if (prm(9u) != 0u) {
         let lx = i32(gid.x) - bitcast<i32>(prm(15u)) * i32(SCALE);
@@ -1391,6 +1439,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         if (has(s, F_ABE) && (!has(s, F_PABE) || (a & 0x80) != 0)) {
             if (!have_dst) {
                 dst = read_frame(s, fl, k);
+            }
+            // Nel vetro conserva l'alfa di destinazione e applica il riflesso del gioco sopra al cielo.
+            if (prm(19u) != 0u && (dst & 0x00F8F8F8u) == 0x00E09088u) {
+                let pixel = vec2<u32>(ux, uy) * SCALE + vec2<u32>(k % SCALE, k / SCALE);
+                let sky = sims_sky(pixel, 640u * SCALE, 448u * SCALE);
+                dst = (dst & 0xFF000000u) | (sky & 0x00FFFFFFu);
             }
             let cd = vec3<i32>(i32(dst & 0xFFu), i32((dst >> 8u) & 0xFFu), i32((dst >> 16u) & 0xFFu));
             let cs = vec3<i32>(r, g, b);

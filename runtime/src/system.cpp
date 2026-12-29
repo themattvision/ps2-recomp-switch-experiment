@@ -5,7 +5,9 @@
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
+#ifdef PS2_GPU
 #include "gs/gpu/hwdraw.hpp"
+#endif
 #include "interp.hpp"
 #include "iop/iop.hpp"
 #include "iop/sif.hpp"
@@ -17,6 +19,7 @@
 #include "ps2/ee_live.hpp"
 #include "kernel.hpp"
 #include "load_stats.hpp"
+#include "switch_timing.inc"
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/hide_home.hpp"
@@ -32,7 +35,7 @@
 #endif
 
 #include <algorithm>
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
@@ -59,9 +62,14 @@
 #include <vector>
 #endif
 
+#ifdef __SWITCH__
+void poll_input();
+#endif
+
 namespace ps2 {
 
 Cpu g_cpu;
+void sims_fotogramma();  // sims_tocco.cpp
 Options g_options;
 
 bool frame_capture_requested(std::uint64_t frame) {
@@ -139,6 +147,7 @@ std::uint64_t next_event_time() {
 }
 
 void run_due_events() {
+    NX_TIME_SCOPE(nx_timing::other);
     sync_iop();
     for (;;) {
         const std::uint64_t t = now();
@@ -434,6 +443,10 @@ void vblank() {
     }
     report_load();
     time_frames();
+#ifdef __SWITCH__
+    ::poll_input();  // Sample hardware before touch gestures and the controller latch.
+#endif
+    sims_fotogramma();
     apply_presses();
     latch_pads();
     quick::frame_check();
@@ -842,6 +855,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
 }
 
 void sync_iop() {
+    NX_TIME_SCOPE(nx_timing::iop);
     const cost::Timer whole(cost::kSync);
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
@@ -1257,6 +1271,7 @@ int run() {
             continue;
         }
         if (c.budget <= 0) refill(c);
+        NX_TIME_SCOPE(nx_timing::ee);
         for (;;) {
             dispatch(c, 0, 0);
             if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
@@ -1309,7 +1324,9 @@ bool present_frame() { return gs::present(); }
 void read_switches() {
     kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;  // PS2_TRACE_INTC=1: the interrupt trace
     read_dispatch_switches();                                          // PS2_INTERP_RANGE
+#ifdef PS2_GPU
     gs::gpu::hw::read_switches();                                      // PS2_GPU_HW_MEMLOG
+#endif
     iop::sio2::read_switches();                                        // PS2_MULTITAP
 }
 void init_graphics() { gs::init(); }
@@ -1690,7 +1707,7 @@ void note_live_library(Thread kind, const void *inside) {
     const int n = g_live_count.load(std::memory_order_relaxed);
     if (n >= kMaxLive) return;
     std::uint64_t base = 0;
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
     Dl_info info{};
     if (dladdr(inside, &info) && info.dli_fbase) base = reinterpret_cast<std::uint64_t>(info.dli_fbase);
 #endif

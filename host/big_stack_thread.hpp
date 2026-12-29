@@ -32,7 +32,12 @@ inline void reserve_crash_stack() {
 #endif
 }
 
+#ifdef __SWITCH__
+// libnx backs the whole stack with physical memory when it creates the thread.
+constexpr std::size_t kEmulationStackBytes = std::size_t{8} << 20;
+#else
 constexpr std::size_t kEmulationStackBytes = std::size_t{64} << 20;  // address space, not memory: pages are used when touched
+#endif
 
 class BigStackThread {
 public:

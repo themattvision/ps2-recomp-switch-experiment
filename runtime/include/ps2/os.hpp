@@ -67,6 +67,11 @@ inline bool set_env(const char *name, const std::string &value) {
 // that last part a power cut a moment after the move can bring back the old file, or on some file systems a file of zeros.
 // Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
 bool move_replacing(const std::string &from, const std::string &to, std::string *why = nullptr);
+#ifdef __SWITCH__
+// libnx may refuse to rename over an existing SD file. Restore a completed
+// previous save before the card loader can interpret a missing file as a blank card.
+bool recover_switch_save(const std::string &target, std::string *why = nullptr);
+#endif
 
 // Holds a lock file for as long as this object lives (in practice: the whole run), so that two runs of the program never use the
 // same memory card at the same time; each would write its own card over the other's saves. On Windows the file is opened with no

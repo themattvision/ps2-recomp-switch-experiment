@@ -1,4 +1,10 @@
 #include "vu_micro.hpp"
+#include "switch_timing.inc"
+#if defined(__SWITCH__) && __has_include(<switch/arm/counter.h>)
+#include "ps2/raster_timing.hpp"
+#include "switch_vu_profile.inc"
+#define NX_VU_PROFILE
+#endif
 
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
@@ -29,6 +35,15 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifdef NX_ARM_VU
+namespace armgen {
+void vu1_F408BCBF8FDC72D0(ps2::Vu0Regs &,std::uint8_t *);
+void vu1_F7F5A8D582C68659(ps2::Vu0Regs &,std::uint8_t *);
+void vu1_CD6795C4DB50CF5D(ps2::Vu0Regs &,std::uint8_t *);
+void vu1_493CB7353C8E745C(ps2::Vu0Regs &,std::uint8_t *);
+void vu1_1714C49AC2602BB8(ps2::Vu0Regs &,std::uint8_t *);
+}
+#endif
 namespace ps2::vu {
 
 std::uint32_t g_trace_vu1_pc = 0;  // entry of the vector program run last (shown by the GS draw trace)
@@ -1050,14 +1065,94 @@ ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
 }
 EntryCache g_entries[2048];
 
+#ifdef NX_VU_PROFILE
+namespace {
+// Same single thread and sampled intervals as tempi.csv.
+struct VuProfile {
+    std::uint64_t lookup_ticks{}, interpreter_ticks{}, longest_ticks{}, longest_key{};
+    unsigned interpreted{}, changes{}, lookups{}, reanalyses{};
+    nx_timing::VuPrograms programs;
+} vu_profile;
+
+struct VuMeasure {
+    std::uint64_t &total;
+    std::uint64_t before{};
+    bool active = nx_timing::core.active;
+    explicit VuMeasure(std::uint64_t &ticks) : total(ticks) {
+        if (active) {
+            nx_timing::core.charge();
+            before = nx_timing::core.ticks[nx_timing::vu1];
+        }
+    }
+    ~VuMeasure() {
+        if (!active) return;
+        // Packet processing and drawing nested inside XGKICK are already
+        // excluded from the VU1 bucket by the shared clock.
+        nx_timing::core.charge();
+        const auto elapsed = nx_timing::core.ticks[nx_timing::vu1] - before;
+        total += elapsed;
+        if (&total == &vu_profile.interpreter_ticks && elapsed > vu_profile.longest_ticks) {
+            vu_profile.longest_ticks = elapsed;
+            vu_profile.longest_key = g_entries[(g_trace_vu1_pc & 16383u) >> 3].key;
+        }
+    }
+};
+}
+
+void write_switch_profile() {
+    static unsigned reports = 0;
+    auto &p = vu_profile;
+    const auto samples = switch_raster.samples;
+    if (auto *file = std::fopen(NX_LOGS "vu1.csv", reports ? "a" : "w")) {
+        if (!reports) {
+            std::fputs("frame,samples,compiled_calls,interpreted_calls,changes,lookups,reanalyses,"
+                       "vu1_ms,lookup_ms,interpreter_ms,remaining_ms,longest_interpreted_key,longest_interpreted_ms", file);
+            nx_timing::VuPrograms::header(file);
+            std::fputc('\n', file);
+        }
+        std::fprintf(file, "%llu,%u,%u,%u,%u,%u,%u,", static_cast<unsigned long long>(frame_count()), samples,
+                     p.programs.calls, p.interpreted, p.changes, p.lookups, p.reanalyses);
+        const auto ms = [samples](std::uint64_t t) { return armTicksToNs(t) / 1e6 / samples; };
+        if (samples) {
+            const auto total = nx_timing::core.ticks[nx_timing::vu1];
+            std::fprintf(file, "%.4f,%.4f,%.4f,%.4f,", ms(total), ms(p.lookup_ticks), ms(p.interpreter_ticks),
+                         ms(total - p.lookup_ticks - p.interpreter_ticks));
+        } else std::fputs(",,,,", file);
+        if (p.interpreted) std::fprintf(file, "%016llX,%.5f", static_cast<unsigned long long>(p.longest_key),
+                                        armTicksToNs(p.longest_ticks) / 1e6);
+        else std::fputc(',', file);
+        p.programs.finish(file, samples, ms);
+        std::fputc('\n', file);
+        std::fclose(file);
+        reports = (reports + 1) % 60;
+    }
+    vu_profile = {};
+}
+#endif
+
 void code_changed(int unit) {
+#ifdef NX_VU_PROFILE
+    if ((unit & 1) && nx_timing::core.active) ++vu_profile.changes;
+#endif
     g_scan[unit & 1] = true;
     ++g_generation[unit & 1];
+}
+
+#ifdef NX_ARM_VU
+#include "../../switch/vu_compare.inc"
+#endif
+void report_arm_vu() {
+#ifdef NX_ARM_VU
+    nxarm::report();
+#endif
 }
 
 void register_programs(const Program *programs, std::uint32_t count) {
     for (std::uint32_t i = 0; i < count; ++i)
         if (programs[i].function) (programs[i].unit == 0 ? g_vu0_programs : g_programs)[programs[i].key] = programs[i].function;
+#ifdef NX_ARM_VU
+    nxarm::install();
+#endif
     for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
     // The log head says how many programs of each vector unit the build holds (the old line "[vu1] Statically registered N compiled
     // vector programs" counted both: N is the sum of the two numbers). Printed for 0 and 0 too (a build without any: register_generated_vu below).
@@ -1084,6 +1179,9 @@ void install_live() {
 }
 
 void kick(int unit, std::uint32_t address) {
+#ifdef NX_ARM_VU
+    if (unit==1) nxarm::observe(address);
+#endif
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
     Unit u = unit_of(unit);
     xgkick(u, address);
@@ -1150,6 +1248,16 @@ std::atomic<std::uint64_t> g_interpreted_calls{0};
 
 std::uint64_t interpreted_calls() { return g_interpreted_calls.load(std::memory_order_relaxed); }
 
+static inline void execute_compiled_vu1(ProgramFn fn) {
+#ifdef NX_VU_PROFILE
+    if (nx_timing::core.active) {
+        const auto key = g_entries[g_vu1_entry >> 3].key;
+        return vu_profile.programs.measure(nx_timing::core, key, [fn] { fn(g_vu1, g_vu1_mem); });
+    }
+#endif
+    fn(g_vu1, g_vu1_mem);
+}
+
 void check_jit(ProgramFn compiled, ProgramFn jit) {
     static std::uint64_t calls = 0, escapes = 0, mismatches = 0;
     static std::uint8_t before_mem[16384], jit_mem[16384];
@@ -1169,7 +1277,7 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
     std::int64_t escape = -1;
     g_kick_log = &kicks;
     g_capture = &escape;
-    compiled(g_vu1, g_vu1_mem);
+    execute_compiled_vu1(compiled);
     g_capture = nullptr;
     g_kick_log = nullptr;
     ++calls;
@@ -1223,7 +1331,7 @@ void interpret(int unit, std::uint32_t pc) {
             if (e.generation == g_generation[1] && e.function) {
                 g_trace_vu1_pc = pc;
                 g_vu1_entry = pc & 16383u;
-                e.function(g_vu1, g_vu1_mem);
+                execute_compiled_vu1(e.function);
             } else {
                 run_entry(1, pc);
             }
@@ -1334,7 +1442,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 std::vector<std::uint32_t> run_kicks, reference_kicks;
                 g_capture = &escape;
                 g_kick_log = &run_kicks;
-                fn(g_vu1, g_vu1_mem);
+                execute_compiled_vu1(fn);
                 g_kick_log = nullptr;
                 g_capture = nullptr;
                 if (escape >= 0) {
@@ -1391,12 +1499,12 @@ void run_entry(int unit, std::uint32_t pc) {
             static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
             if (timed) {
                 const std::uint64_t t0 = time_stamp();
-                fn(g_vu1, g_vu1_mem);
+                execute_compiled_vu1(fn);
                 time_note(g_entries[(pc & 16383u) >> 3].key, time_stamp() - t0);
                 return;
             }
             if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
-            else fn(g_vu1, g_vu1_mem);
+            else execute_compiled_vu1(fn);
             return;
         }
     }
@@ -1410,6 +1518,14 @@ void run_entry(int unit, std::uint32_t pc) {
             std::fprintf(stderr, "\n");
         }
     }
+#ifdef NX_VU_PROFILE
+    if (unit == 1) {
+        if (nx_timing::core.active) ++vu_profile.interpreted;
+        VuMeasure measure(vu_profile.interpreter_ticks);
+        run_fast(unit, pc);
+        return;
+    }
+#endif
     run_fast(unit, pc);
 }
 
@@ -1417,6 +1533,10 @@ ProgramFn lookup(std::uint32_t address) {
     EntryCache &e = g_entries[(address & 16383u) >> 3];
     g_last_key = 0;
     if (e.generation == g_generation[1]) return e.function;
+#ifdef NX_VU_PROFILE
+    if (nx_timing::core.active) ++vu_profile.lookups;
+    VuMeasure measure(vu_profile.lookup_ticks);
+#endif
     e.generation = g_generation[1];
     for (const Candidate &c : e.candidates)
         if (candidate_matches(c, g_vu1_code)) {
@@ -1425,6 +1545,9 @@ ProgramFn lookup(std::uint32_t address) {
             e.key = c.key;
             return e.function;
         }
+#ifdef NX_VU_PROFILE
+    if (nx_timing::core.active) ++vu_profile.reanalyses;
+#endif
     const std::vector<std::uint32_t> pcs = reachable(g_vu1_code, 16383u, address);
     const std::uint64_t key = program_key_moved(g_vu1_code, pcs, address & 16383u, 16383u);
     g_last_key = key;
@@ -1588,6 +1711,7 @@ void run_fast(int n, std::uint32_t address) {
 
 void vu0_vi_written(unsigned reg) {
     if (!(vu0_wait_mask & (1u << reg))) return;
+    NX_TIME_SCOPE(nx_timing::vu0);
     vu0_wait_mask = 0;
     if (ProgramFn fn = g_vu0_wait_fn) {
         g_vu0_wait_fn = nullptr;
@@ -1600,6 +1724,7 @@ void vu0_vi_written(unsigned reg) {
 }
 
 void run(int n, std::uint32_t address) {
+    NX_TIME_SCOPE(n ? nx_timing::vu1 : nx_timing::vu0);
     if (n == 0) {
         if (vu0_polling()) return;
         static const bool report = [] {

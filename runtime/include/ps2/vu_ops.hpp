@@ -797,7 +797,7 @@ PS2_VU_INLINE v4u vswz(v4u v) { return __builtin_shufflevector(v, v, A, B, C, D)
 // What the vector units do to every number they take in or give out: an exponent of 255 is an ordinary number that is cut
 // down to the largest float (0x7F7FFFFF), and a denormal becomes a zero with its sign.
 PS2_VU_INLINE v4u vfix_generic(v4u x) {
-    const v4i clamped = __builtin_elementwise_min((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
+    const v4i clamped = ps2::vu::vector_min((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
     const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
     return (x & 0x80000000u) | (v4u)(clamped & normal);
 }
@@ -883,7 +883,7 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction)
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     const v4i v = (v4i)x;
     v4f f = __builtin_convertvector(v, v4f);
-    if (__builtin_reduce_or((v4i)(x + 0x01000000u > 0x02000000u))) {
+    if (ps2::vu::vector_or4((v4i)(x + 0x01000000u > 0x02000000u))) {
         const v4i big = f >= 2147483648.0f;
         const v4i back = __builtin_convertvector((v4f)((v4i)f & ~big), v4i);
         const v4i over = big | ((v >= 0) & (back > v)) | ((v < 0) & (back < v));
@@ -1116,7 +1116,7 @@ struct FlagPipeV : FlagPipe {
     }
     PS2_VU_INLINE void add_sticky(v4u v) {
         const v4i m = (v4i)(v & 0x7FFFFFFFu);
-        lo_mag = __builtin_elementwise_min(lo_mag, m);
+        lo_mag = ps2::vu::vector_min(lo_mag, m);
         signs |= v;
     }
     template <unsigned D, bool S = true>
@@ -1181,8 +1181,8 @@ struct FlagPipeV : FlagPipe {
             if (mac & 0x00F0u) status |= 0x2u;
             if (mac & 0xF000u) status |= 0x8u;
         }
-        if (__builtin_reduce_or((v4u)(lo_mag < 0x00800000))) status |= 0x40u;
-        if (__builtin_reduce_or(signs) & 0x80000000u) status |= 0x80u;
+        if (ps2::vu::vector_or4((v4u)(lo_mag < 0x00800000))) status |= 0x40u;
+        if (ps2::vu::vector_or4(signs) & 0x80000000u) status |= 0x80u;
         r.status = status;
     }
 };

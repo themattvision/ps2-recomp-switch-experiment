@@ -5,6 +5,11 @@
 #endif
 #include "crash.hpp"
 
+#ifdef __SWITCH__
+// libnx handles ARM exceptions. The desktop reporter relies on POSIX signal contexts.
+void crash::install(After) {}
+#else
+
 #include "ps2/crash.hpp"
 
 #include <cstdint>
@@ -1107,3 +1112,4 @@ void install(After after) {
 }
 
 }
+#endif  // __SWITCH__

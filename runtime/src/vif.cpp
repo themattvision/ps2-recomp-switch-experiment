@@ -1,4 +1,5 @@
 #include "vif.hpp"
+#include "switch_timing.inc"
 
 #include "dmac.hpp"
 #include "gs/gif.hpp"
@@ -702,6 +703,7 @@ void describe_vu1() {
 // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
+    NX_TIME_SCOPE(nx_timing::vif);
     if (count & kTicketWords) [[unlikely]] {  // the vector thread: a depth trip's ticket from transfer_trip
         take_ticket(words, count & ~kTicketWords);
         return;

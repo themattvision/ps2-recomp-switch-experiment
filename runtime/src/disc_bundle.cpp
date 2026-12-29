@@ -498,7 +498,7 @@ std::string current_executable_path() {
     if (len == 0 || len >= buf.size()) return {};
     buf.resize(len);
     return os::utf8(std::filesystem::path(buf));
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
     std::error_code ec;
     std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (!ec && !p.empty()) return os::utf8(p);

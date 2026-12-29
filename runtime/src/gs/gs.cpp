@@ -5,6 +5,7 @@
 #include "raster.hpp"
 #include "../hw.hpp"
 #include "../kernel.hpp"
+#include "../switch_timing.inc"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
 #endif
@@ -14,6 +15,11 @@
 #include "ps2/os.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
+#if defined(__SWITCH__) && __has_include(<switch/arm/counter.h>)
+#include "ps2/raster_timing.hpp"
+#include <switch/arm/counter.h>
+#define NX_DRAW_PROFILE
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +46,41 @@ bool any();  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of cal
 }
 
 State g_state;
+#ifdef NX_EMULATOR_TEST
+namespace trial {
+bool omit_draws = false;
+void record(unsigned kind, const void *payload = nullptr, std::size_t length = 0);
+}
+#endif
+#ifdef NX_DRAW_PROFILE
+// Same thread and sampling window as the inner raster timer. Include cache
+// lookup, validation, capture and replay in the outer measurement.
+struct DrawGroup {
+    unsigned attr, fpsm, tpsm, zmsk, filter, test, count, reused;
+    std::uint64_t ticks, raster;
+};
+static DrawGroup groups[64]{};
+static unsigned group_count;
+static auto &draw_ticks = nx_timing::core.draw_ticks;
+double finish_draw_report(unsigned long long frame) {
+    const double total = armTicksToNs(draw_ticks) / 1e6;
+    if (total >= 50 && group_count) {
+        std::sort(groups, groups + group_count, [](auto &a, auto &b) { return a.ticks > b.ticks; });
+        if (auto *out = std::fopen(NX_LOGS "disegno.csv", "w")) {
+            std::fprintf(out, "frame,attr,frame_psm,tex_psm,zmask,filter,test,count,reused,draw_ms,raster_ms\n");
+            for (unsigned i = 0; i < group_count; ++i) {
+                const auto &g = groups[i];
+                std::fprintf(out, "%llu,%x,%x,%x,%u,%x,%x,%u,%u,%.3f,%.3f\n", frame, g.attr, g.fpsm,
+                             g.tpsm, g.zmsk, g.filter, g.test, g.count, g.reused,
+                             armTicksToNs(g.ticks) / 1e6, armTicksToNs(g.raster) / 1e6);
+            }
+            std::fclose(out);
+        }
+    }
+    group_count = 0;
+    return total;
+}
+#endif
 std::uint32_t g_setup_generation = 0;
 
 void serve_state(const void *payload);
@@ -191,15 +232,45 @@ void build_tables() {
 
 std::uint32_t wrap(std::uint32_t a) { return a & (kMemorySize - 1); }
 
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+#include "switch_draw.inc"
+#endif
+
+// Keep VRAM observable in GS submission order without a branch per pixel.
+inline void finish_batch() {
+#ifdef NX_SCENE_GPU
+    memo::scene::flush();
+#endif
+#ifdef NX_STQ_GPU
+    memo::stq::flush();
+#endif
+}
+
 template <typename T>
 T get(std::uint32_t a) {
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+    if (memo::recording) memo::touch<0>(wrap(a));
+#endif
     T v;
+#ifdef PS2_TEST_NX_PAGES
+    std::memcpy(&v, page_probe::access(g_memory, wrap(a), false), sizeof v);
+#else
     std::memcpy(&v, g_memory + wrap(a), sizeof v);
+#endif
     return v;
 }
 
 template <typename T>
-void put(std::uint32_t a, T v) { std::memcpy(g_memory + wrap(a), &v, sizeof v); }
+void put(std::uint32_t a, T v) {
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+    if (memo::recording) memo::touch<sizeof(T)>(wrap(a));
+#endif
+#ifdef PS2_TEST_NX_PAGES
+    std::memcpy(page_probe::access(g_memory, wrap(a), true), &v, sizeof v);
+#else
+    std::memcpy(g_memory + wrap(a), &v, sizeof v);
+#endif
+}
 
 std::uint32_t page_address(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t pw, std::uint32_t ph) {
     const std::uint32_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
@@ -386,13 +457,65 @@ void transfer_pixel(std::uint32_t value) {
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
 
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+// Image payloads can stop halfway through any row. Split at page and row
+// boundaries, so only the swizzle lookup is left inside the innermost loop.
+template<typename T, std::size_t H, std::size_t W>
+void feed_pages(const std::uint8_t *data, std::size_t bytes, const std::uint32_t (&table)[H][W]) {
+    const auto buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const unsigned bp = buf >> 32 & 0x3fff, bw = buf >> 48 & 63;
+    const unsigned dx = pos >> 32 & 2047, dy = pos >> 48 & 2047;
+    const unsigned w = reg & 4095, h = reg >> 32 & 4095;
+    if (!w) return;
+    auto &tr = g_transfer;
+    auto left = bytes / sizeof(T);
+    while (left && tr.active) {
+        const unsigned x = (dx + tr.x) & 2047, y = (dy + tr.y) & 2047;
+        const unsigned col = x % W;
+        const unsigned n = std::min<std::size_t>({left, W - col, w - tr.x});
+        const unsigned base = page_address(bp, bw, x, y, W, H);
+        const auto *off = table[y % H] + col;
+        for (unsigned j = 0; j < n; ++j) {
+            T value;
+            std::memcpy(&value, data + j * sizeof(T), sizeof(T));
+            put<T>(base + off[j], value);
+        }
+        data += n * sizeof(T);
+        left -= n;
+        tr.x += n;
+        if (tr.x >= w) {
+            tr.x = 0;
+            if (++tr.y >= h) tr.active = false;
+        }
+    }
+}
+#endif
+
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
     if (!cpu_raster()) return;
     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
+    finish_batch();
+#ifdef NX_WORLD_COMPARE
+    memo::scene::invalidate_world();
+#endif
+#ifdef NX_EMULATOR_TEST
+    trial::record(4, data, bytes);
+#endif
     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
+    NX_TIME_SCOPE(nx_timing::transfer);
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+    if (g_transfer.x < (g_state.trxreg & 4095)) {
+        switch (psm) {
+        case PSMCT32: return feed_pages<std::uint32_t>(data, bytes, g_off32);
+        case PSMCT16: return feed_pages<std::uint16_t>(data, bytes, g_off16);
+        case PSMCT16S: return feed_pages<std::uint16_t>(data, bytes, g_off16s);
+        case PSMT8: return feed_pages<std::uint8_t>(data, bytes, g_off8);
+        }
+    }
+#endif
     const std::uint32_t bits = bits_per_pixel(psm);
     if (bits == 24) {
         for (std::size_t i = 0; i < bytes && g_transfer.active; ++i) {
@@ -413,6 +536,14 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
 }
 
 void local_copy() {
+    finish_batch();
+#ifdef NX_WORLD_COMPARE
+    memo::scene::invalidate_world();
+#endif
+#ifdef NX_EMULATOR_TEST
+    trial::record(5);
+#endif
+    NX_TIME_SCOPE(nx_timing::transfer);
     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
     const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, dpsm = static_cast<std::uint32_t>(buf >> 56) & 0x3Fu;
@@ -452,6 +583,14 @@ void load_clut(std::uint64_t tex0) {
                      static_cast<unsigned long long>((tex0 >> 55) & 1u), static_cast<unsigned long long>((tex0 >> 51) & 0xFu), static_cast<unsigned long long>((tex0 >> 20) & 0x3Fu), before0, before1,
                      skipped ? "skipped" : "loaded");
     if (skipped) return;
+#ifdef NX_SCENE_GPU
+    // A CSM1 32-bit palette fits in the first 16 by 16 texels. Keep
+    // pending geometry only if this read is strictly outside both targets.
+    // Each queued indexed material has already saved its own palette.
+    if (((tex0>>51)&31u)==0 && cbp>=11840 && cbp<=16384-32) memo::stq::flush();
+    else
+#endif
+    finish_batch();
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
     const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
     const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
@@ -490,7 +629,30 @@ void load_clut(std::uint64_t tex0) {
 
 }
 
-std::uint8_t *memory() { return g_memory; }
+std::uint8_t *memory() { finish_batch(); return g_memory; }
+
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+namespace raster {
+void pal_row(unsigned src, unsigned sw, unsigned dst, unsigned dw, unsigned y,
+                     unsigned first, unsigned last, unsigned top, unsigned bottom, unsigned fraction) {
+    const unsigned a = page_address(src, sw, 0, top, 64, 32);
+    const unsigned b = page_address(src, sw, 0, bottom, 64, 32);
+    const unsigned out = page_address(dst, dw, 0, y, 64, 64);
+    const auto mix = [fraction](unsigned l, unsigned r) {
+        return (((l & 0x00ff00ffu) * (16-fraction) + (r & 0x00ff00ffu) * fraction + 0x00080008u) >> 4) & 0x00ff00ffu;
+    };
+    for (unsigned x = first; x <= last; ++x) {
+        const unsigned page = (x >> 6) << 13, col = x & 63;
+        const auto l = get<std::uint32_t>(page + a + g_off32[top & 31][col]);
+        const auto r = get<std::uint32_t>(page + b + g_off32[bottom & 31][col]);
+        const auto rb = mix(l, r), ga = mix(l >> 8, r >> 8);
+        const unsigned packed = ((rb >> 3) & 31) | ((ga << 2) & 0x3e0) |
+                                ((rb >> 9) & 0x7c00) | ((ga >> 8) & 0x8000);
+        put<std::uint16_t>(page + out + g_off16s[y & 63][col], packed);
+    }
+}
+}
+#endif
 
 void swizzle_tables(std::vector<std::uint32_t> &out) {
     out.clear();
@@ -623,6 +785,7 @@ void init() {
 }
 
 void render_reset() {
+    finish_batch();
 #ifdef PS2_GPU
     g_seen_ranges.clear();
     g_transfer_stale = false;
@@ -639,6 +802,7 @@ void render_reset() {
 // A reset through CSR clears the drawing environment, not just the vertex queue,
 // as PCSX2 does: Downhill Domination's movie player leaves SCANMSK set for it.
 void soft_reset() {
+    finish_batch();
     std::uint32_t clut[512];
     std::memcpy(clut, g_state.clut, sizeof clut);
     std::memset(&g_state, 0, sizeof g_state);
@@ -857,7 +1021,24 @@ void transfer(const State &s, std::uint64_t dir) {
     if (s.count < needed) return;
     if (draw) {
         if (!trace::any() || trace::draw(s, needed)) {
-            if (cpu_raster()) raster::draw(s, s.queue, needed);
+#ifdef NX_EMULATOR_TEST
+            if (cpu_raster() && !trial::omit_draws) {
+#else
+            if (cpu_raster()) {
+#endif
+#ifdef NX_EMULATOR_TEST
+                trial::record(needed);
+#endif
+#if defined(__SWITCH__) || defined(PS2_TEST_NX_MEMO)
+#ifdef NX_DRAW_PROFILE
+                if (switch_raster.measuring()) memo::profile(s, needed);
+                else
+#endif
+                memo::draw(s, needed);
+#else
+                raster::draw(s, s.queue, needed);
+#endif
+            }
 #ifdef PS2_GPU
             if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
@@ -1042,6 +1223,7 @@ void path1_drawing(bool on) { g_path1_drawing = on; }
 bool path1_may_interrupt() { return (g_imr & 0x300u) != 0x300u; }
 
 void signal(std::uint32_t reg, std::uint64_t value) {
+    finish_batch();
     const std::uint32_t mask = static_cast<std::uint32_t>(value >> 32), id = static_cast<std::uint32_t>(value);
     switch (reg) {
     case 0x60:
@@ -1760,6 +1942,8 @@ int download_left() {
 }
 
 void render_read_image(std::uint8_t *data, std::uint32_t qwords) {
+    finish_batch();
+    NX_TIME_SCOPE(nx_timing::transfer);
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     std::memset(data, 0, bytes);
     if (!g_transfer.active || (g_state.trxdir & 3u) != 1) return;
@@ -1944,7 +2128,59 @@ bool present(const DisplayRegs &r) {
 
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return display(display_regs(), rgba, width, height); }
 
+#ifdef __SWITCH__
+// DISPFB bases are page aligned. Each page can wrap once as a unit and all
+// swizzled offsets for that page remain within its 8192 bytes.
+static void scanout_rect(std::uint32_t *origin, std::uint32_t stride, std::uint32_t bp, std::uint32_t bw,
+                         std::uint32_t psm, std::uint32_t sx, std::uint32_t sy, bool halved,
+                         std::uint32_t first_line, std::uint32_t width, std::uint32_t height) {
+    for (std::uint32_t row = 0; row < height; ++row) {
+        auto *dst = origin + row * stride;
+        const auto line = first_line + row;
+        if (halved && (line & 1u) && row) {
+            std::memcpy(dst, dst - stride, width * sizeof(*dst));
+            continue;
+        }
+        const auto y = sy + (halved ? line / 2 : line);
+        if (psm == PSMCT32 || psm == PSMCT24) {
+            const std::uint32_t *offsets;
+            auto page = address32_page_row(bp, bw, sx, y, offsets);
+            for (std::uint32_t written = 0; written < width; page += 8192) {
+                const auto col = (sx + written) & 63u;
+                const auto count = std::min(width - written, 64u - col);
+                const auto *base = g_memory + wrap(page);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    std::uint32_t color;
+                    std::memcpy(&color, base + offsets[col + i], sizeof(color));
+                    dst[written + i] = color | 0xFF000000u;
+                }
+                written += count;
+            }
+        } else if (psm == PSMCT16 || psm == PSMCT16S) {
+            const auto *offsets = (psm == PSMCT16 ? g_off16 : g_off16s)[y & 63u];
+            auto page = page_address(bp, bw, sx, y, 64, 64);
+            for (std::uint32_t written = 0; written < width; page += 8192) {
+                const auto col = (sx + written) & 63u;
+                const auto count = std::min(width - written, 64u - col);
+                const auto *base = g_memory + wrap(page);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    std::uint16_t c;
+                    std::memcpy(&c, base + offsets[col + i], sizeof(c));
+                    dst[written + i] = ((c & 31u) << 3) | ((c & 0x3e0u) << 6) |
+                                       ((c & 0x7c00u) << 9) | 0xff000000u;
+                }
+                written += count;
+            }
+        } else {
+            for (std::uint32_t x = 0; x < width; ++x)
+                dst[x] = read_pixel(psm, bp, bw, sx + x, y) | 0xFF000000u;
+        }
+    }
+}
+#endif
+
 bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    finish_batch();
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
     if (circuit < 0) return false;
     const std::uint64_t fb = r.dispfb[circuit], disp = r.display[circuit];
@@ -1967,6 +2203,17 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
     }
 #endif
     rgba.resize(static_cast<std::size_t>(width) * height);
+#ifdef __SWITCH__
+    scanout_rect(rgba.data(), width, fbp * 32, fbw, psm, dbx, dby, halved, 0, width, height);
+    if (const auto o = display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1]); o.active) {
+        const int left = std::max(0, o.x), top = std::max(0, o.y);
+        const int right = std::min(int(width), o.x + int(o.width));
+        const int bottom = std::min(int(height), o.y + int(o.height));
+        if (left < right && top < bottom)
+            scanout_rect(rgba.data() + top * width + left, width, o.fbp, o.fbw, o.psm, o.dbx + (left - o.x),
+                         o.dby, halved, top - o.y, right - left, bottom - top);
+    }
+#else
     for (std::uint32_t y = 0; y < height; ++y)
         for (std::uint32_t x = 0; x < width; ++x) {
             std::uint32_t c = read_pixel(psm, fbp * 32, fbw, dbx + x, dby + (halved ? y / 2 : y));
@@ -1988,6 +2235,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
             }
         }
     }
+#endif
 #ifdef PS2_GPU
     if (!g_gpu_frame.empty() && g_gpu_frame.size() == rgba.size()) {
         std::size_t differ = 0;
@@ -2056,6 +2304,7 @@ void flush_and_wait() {
         while (g_idle_done.load() == seen) queue::wait(g_idle_done, seen);
         return;
     }
+    finish_batch();
 #ifdef PS2_GPU
     if (gpu_on()) gpu::wait_idle();
 #endif
@@ -2245,6 +2494,7 @@ void dump_raw(const char *path) {
 }
 
 void stats() {
+    finish_batch();
     if (const std::string spec = os::env("PS2_DUMP_VRAM"); !spec.empty()) dump_region(spec.c_str());
     if (const std::string raw = os::env("PS2_DUMP_VRAM_RAW"); !raw.empty()) dump_raw(raw.c_str());
 #ifdef PS2_GPU

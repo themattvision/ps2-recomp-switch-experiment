@@ -694,6 +694,30 @@ bool must_unwind() {
 
 bool in_handler() { return g_in_handler; }
 bool interruptible() { return interrupts_enabled() && !g_in_handler; }
+
+std::uint32_t guest_call(Cpu &c, std::uint32_t address, const std::uint32_t *args, int n) {  // sims_tocco.cpp
+    ThreadContext saved;
+    save_context(c, saved);
+    const bool nested = g_in_handler;
+    g_in_handler = true;
+    const std::uint32_t status = c.cop0[12];
+    c.cop0[12] = (status & ~0x10001u) | 0x2u;
+    for (int i = 0; i < n; ++i) c.r[4 + i].sd[0] = static_cast<std::int32_t>(args[i]);
+    c.r[29].sd[0] = static_cast<std::int32_t>((saved.r[29].w[0] - 0x400u) & ~15u);
+    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
+    c.pc = address;
+    while (!halted()) {
+        c.pc &= ~kUnwind;
+        if (c.pc == kHandlerReturn) break;
+        if (c.budget <= 0) set_budget(c, 20000);
+        dispatch(c, 0, 0);
+    }
+    const std::uint32_t result = c.r[2].w[0];
+    load_context(c, saved);
+    c.cop0[12] = status;
+    g_in_handler = nested;
+    return result;
+}
 int current_thread() { return g_current; }
 
 // A hold of the picture pace is due: hold the thread it is for, at this safe point, until the refresh in g_pace_until.

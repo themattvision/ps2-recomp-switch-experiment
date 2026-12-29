@@ -7,7 +7,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -34,6 +34,20 @@ std::string system_message(DWORD code) {
 
 }
 
+#ifdef __SWITCH__
+bool recover_switch_save(const std::string &target, std::string *why) {
+    std::error_code error;
+    const auto previous = path(target + ".nx-previous");
+    const auto current = path(target);
+    if (std::filesystem::is_regular_file(previous, error)) {
+        if (!std::filesystem::exists(current, error) && !error)
+            std::filesystem::rename(previous, current, error);
+    } else if (error == std::errc::no_such_file_or_directory) error.clear();
+    if (error && why) *why = error.message();
+    return !error;
+}
+#endif
+
 bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
 #ifdef _WIN32
     // MOVEFILE_WRITE_THROUGH: the call returns once the move is on the disk, not just in the system's cache
@@ -42,12 +56,34 @@ bool move_replacing(const std::string &from, const std::string &to, std::string 
     return false;
 #else
     std::error_code error;
+#ifdef __SWITCH__
+    if (from == to + ".tmp") {
+        if (!recover_switch_save(to, why)) return false;
+        const auto current = path(to), previous = path(to + ".nx-previous");
+        if (std::filesystem::is_regular_file(current, error)) {
+            if (std::filesystem::is_regular_file(previous, error)) std::filesystem::remove(previous, error);
+            if (error == std::errc::no_such_file_or_directory) error.clear();
+            if (!error) std::filesystem::rename(current, previous, error);
+            if (!error) {
+                std::filesystem::rename(path(from), current, error);
+                if (!error) {
+                    std::filesystem::remove(previous, error);
+                    return true;
+                }
+                std::error_code rollback;
+                std::filesystem::rename(previous, current, rollback);
+            }
+            if (why) *why = error.message();
+            return false;
+        }
+    }
+#endif
     std::filesystem::rename(path(from), path(to), error);
     if (error) {
         if (why) *why = error.message();
         return false;
     }
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
     // the new name is part of the folder, so the folder is synced too (a file's own fsync does not cover its name)
     std::filesystem::path folder = path(to).parent_path();
     if (folder.empty()) folder = ".";
@@ -75,10 +111,10 @@ bool FileLock::take(const std::string &file, bool &busy, std::string &why) {
     }
     handle_ = reinterpret_cast<std::intptr_t>(h);
     return true;
-#elif defined(__EMSCRIPTEN__)
+#elif defined(__EMSCRIPTEN__) || defined(__SWITCH__)
     (void)file;
     (void)why;
-    handle_ = 0;  // one page, one run: nothing to lock against
+    handle_ = 0;  // a single application instance owns the memory card
     return true;
 #else
     const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -103,7 +139,7 @@ void FileLock::release() {
     if (handle_ == -1) return;
 #ifdef _WIN32
     CloseHandle(reinterpret_cast<HANDLE>(handle_));
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
     ::close(static_cast<int>(handle_));
 #endif
     handle_ = -1;

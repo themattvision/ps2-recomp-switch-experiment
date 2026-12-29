@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer TexturePixels { uint texels[]; };
+layout(std430,binding=1) readonly buffer Geometry { float triangles[]; };
+layout(std430,binding=2) readonly buffer OrderedTiles { uint bins[]; };
+layout(std430,binding=3) buffer Surface { uint pixels[]; };
+layout(std430,binding=4) readonly buffer Tables { uint offsets[]; };
+#define STQ_PRECISE precise
+#define STQ_RAW
+uint address32(uint x, uint y, uint stride) {
+    return ((y>>5u)*stride+(x>>6u))*2048u+(offsets[(y&31u)*64u+(x&63u)]>>2u);
+}
+uint tap256(int x, int y) {
+    return texels[address32(uint(x)&255u,uint(y)&255u,4u)];
+}
+#include "stq_kernel.inc"
+void main() {
+    // Each aligned pair of PSMZ16S depths shares one 32-bit word. Keep the
+    // two pixels on the same invocation to avoid halfword write races.
+    uint lane=gl_GlobalInvocationID.x, y=gl_GlobalInvocationID.y;
+    uint left=(lane&7u)+((lane>>3u)<<4u);
+    uint zi=640u*448u+((y>>6u)*10u+(left>>6u))*2048u+
+        (offsets[2048u+(y&63u)*64u+(left&63u)]>>2u);
+    uint depths=pixels[zi], nextDepths=0u;
+    for (uint j=0u;j<2u;j++) {
+        uint x=left+j*8u, index=address32(x,y,10u);
+        uint color=pixels[index], depth=(depths>>(16u*j))&65535u;
+        shadePairMember(x,y,color,depth);
+        pixels[index]=color;
+        nextDepths|=depth<<(16u*j);
+    }
+    pixels[zi]=nextDepths;
+}

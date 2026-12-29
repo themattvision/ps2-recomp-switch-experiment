@@ -553,6 +553,12 @@ void load_card() {
     }
     std::vector<std::uint8_t> data;
     c.file = named;
+#ifdef __SWITCH__
+    if (!os::recover_switch_save(named, &why) || !os::recover_switch_save(fresh, &why)) {
+        std::fprintf(stderr, "[mc] recupero scheda interrotto, %s\n", why.c_str());
+        return;
+    }
+#endif
     CardFile got = read_card_file(named, data, why);
     const bool has_backups = !list_backups(named).empty();
     if ((got == CardFile::damaged && (has_backups || data.size() == kCardBytes)) || (got == CardFile::empty && has_backups)) {

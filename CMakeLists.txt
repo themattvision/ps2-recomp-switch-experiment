@@ -119,6 +119,10 @@ else()
         runtime/src/interp.cpp
         recomp/r5900.cpp
         runtime/src/system.cpp
+        runtime/src/sims_largo.cpp
+        runtime/src/sims_tocco.cpp
+        runtime/src/sims_banco.cpp
+        runtime/src/sims_parole.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp

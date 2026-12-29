@@ -7,6 +7,25 @@
 
 namespace ps2::vu {
 
+// devkitA64 GCC has vector arithmetic, but lacks these Clang reductions.
+template <class V>
+inline auto vector_or4(V value) {
+#if defined(__SWITCH__) && !defined(__clang__)
+    return value[0] | value[1] | value[2] | value[3];
+#else
+    return __builtin_reduce_or(value);
+#endif
+}
+
+template <class V>
+inline V vector_min(V a, V b) {
+#if defined(__SWITCH__) && !defined(__clang__)
+    return a < b ? a : b;
+#else
+    return __builtin_elementwise_min(a, b);
+#endif
+}
+
 inline bool lane(unsigned dest, int i) { return dest & (8u >> i); }
 
 template <typename F>
@@ -278,7 +297,7 @@ PS2_VU4 unsigned tops(u32x4 m) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     return static_cast<unsigned>(__builtin_ia32_movmskps((f32x4)m));
 #else
-    return __builtin_reduce_or((m >> 31) << u32x4{0u, 1u, 2u, 3u});
+    return vector_or4((m >> 31) << u32x4{0u, 1u, 2u, 3u});
 #endif
 }
 
@@ -300,7 +319,7 @@ PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     const s32x4 cut = (s32x4)__builtin_ia32_psllv4si((s32x4)splat(~0u), (s32x4)diff);
     small &= (u32x4)(cut >> 1) & (u32x4)((s32x4)diff < 25);
 #else
-    const s32x4 d = (s32x4)__builtin_elementwise_min((s16x8)diff, (s16x8)splat(25u));
+    const s32x4 d = (s32x4)vector_min((s16x8)diff, (s16x8)splat(25u));
     const u32x4 pow2 = (u32x4)__builtin_convertvector((f32x4)(((u32x4)d + 127u) << 23), s32x4);
     small &= (u32x4)((s32x4)(0u - pow2) >> 1) & (u32x4)(d < 25);
 #endif
@@ -334,7 +353,7 @@ void known_flush_miss(u32x4 x);
 // `m`: the lanes the claim is about (the instruction's dest; the rest of the result is thrown away).
 template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
 #if defined(PS2_VU4_CHECK_KNOWN)
-    if (K && __builtin_reduce_or((u32x4)(flush(x) != x) & m)) known_flush_miss(x);
+    if (K && vector_or4((u32x4)(flush(x) != x) & m)) known_flush_miss(x);
 #endif
     return K ? x : flush(x);
 }
